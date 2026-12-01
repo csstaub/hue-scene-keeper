@@ -94,6 +94,9 @@ scene_name: "Natural Light"     # localized by the Hue app; `list` shows yours
 exclude:
   rooms:  ["Bedroom"]           # never recalled at all
   lights: ["Night Stand Left"]  # never *trigger* a recall
+
+enforce:
+  groups: ["Downstairs"]        # re-applied every 15m, while every light is on
 ```
 
 ### What "excluded" means
@@ -125,6 +128,32 @@ The room's exclusion hands the ceiling light to the zone. Switching it on recall
 the *zone's* scene, which does not include the night light. The night light now
 belongs to no group at all. It never triggers anything, and no recall ever
 touches it. `resolve <light>` shows exactly this reasoning per light.
+
+### Keeping a room in its scene
+
+Everything above reacts to a light coming on. `enforce` is for the rest of the
+day: a room or zone that other automations, or people, keep nudging off the
+scene is put back into it on a timer.
+
+```yaml
+enforce:
+  interval: 15m
+  groups: ["Downstairs", "Kitchen"]
+```
+
+One rule makes this safe to leave running: **enforcement only ever happens while
+every light in the group is on.** A recall turns on every light in the group, and
+enforcement must never switch on a light somebody turned off. A group with one
+light off is left exactly as it is until the next tick, and that includes lights
+in `exclude.lights`. So enforce the group whose lights go on and off together.
+The scene is the one a switch-on would recall, so `smart_scene_overrides` applies
+here too. A group that is also in `exclude.rooms` is never recalled; the daemon
+warns about the contradiction and the exclusion wins.
+
+The check runs when the recall is about to go out, not when the timer fires. The
+first tick comes one full interval after start, so a restart never restyles a
+room. `list` marks enforced groups, and `resolve <light>` says when a light's
+group is on the timer.
 
 ## Commands
 
@@ -355,6 +384,12 @@ responsiveness on a manual switch.
 If the bridge refuses a recall for a transient reason (429, 503, a timeout), the
 recall is retried three times with a growing delay. A refusal it cannot recover
 from, such as a deleted scene, is logged once and not repeated.
+
+A periodic enforcement is an ordinary recall that arrived by timer instead of by
+switch. It waits for the same quiet gap, respects the same cooldown and floor, and
+is sent by the same code. Its echo is harmless by construction: the lights it
+lands on are already on, so the bridge reports brightness and color changes, not
+off→on edges, and those can only ever defer a recall, never cause one.
 
 ### Security
 

@@ -44,6 +44,19 @@ const MaxRequestsPerSecond = 20
 // meant as milliseconds.
 const MaxRecallInterval = time.Hour
 
+// DefaultEnforceInterval is how often an enforced group is put back into its
+// scene when nothing in the config says otherwise.
+const DefaultEnforceInterval = 15 * time.Minute
+
+// MinEnforceInterval is the shortest permitted enforcement period. Enforcement
+// is a recall on a timer, so anything near the recall floor would have the
+// daemon restyling a room over and over while someone is trying to dim it.
+const MinEnforceInterval = time.Minute
+
+// MaxEnforceInterval is the longest. A ceiling, like MaxRecallInterval: a bare
+// number means seconds, and 86400 of them is a day.
+const MaxEnforceInterval = 24 * time.Hour
+
 // Duration is a time.Duration that accepts "5s"-style YAML strings.
 type Duration time.Duration
 
@@ -156,6 +169,20 @@ type Config struct {
 		// caused by another light in the same room.
 		Lights []string `yaml:"lights"`
 	} `yaml:"exclude"`
+
+	Enforce struct {
+		// Interval is how often each group in Groups is put back into its
+		// scene. Zero means the default, like every other duration here.
+		Interval Duration `yaml:"interval"`
+
+		// Groups are rooms or zones (name or id) recalled on that timer, but
+		// only while every one of their lights is on. A recall turns on every
+		// light in the group, and enforcement must never switch on a light
+		// somebody turned off. An empty list turns the feature off. The scene
+		// is the same one a switch-on would recall: smart_scene_overrides
+		// first, then the one named scene_name.
+		Groups []string `yaml:"groups"`
+	} `yaml:"enforce"`
 }
 
 // Default returns the configuration used when no file exists.
@@ -169,6 +196,7 @@ func Default() *Config {
 	}
 	c.Bridge.RequestsPerSecond = DefaultRequestsPerSecond
 	c.Bridge.RequestTimeout = Duration(hue.DefaultRequestTimeout)
+	c.Enforce.Interval = Duration(DefaultEnforceInterval)
 	return c
 }
 
@@ -256,6 +284,9 @@ func (c *Config) applyDefaults() {
 	if c.Bridge.RequestTimeout == 0 {
 		c.Bridge.RequestTimeout = Duration(hue.DefaultRequestTimeout)
 	}
+	if c.Enforce.Interval == 0 {
+		c.Enforce.Interval = Duration(DefaultEnforceInterval)
+	}
 }
 
 func (c *Config) validate() error {
@@ -272,6 +303,7 @@ func (c *Config) validate() error {
 		{"coalesce_window", c.CoalesceWindow.Duration()},
 		{"coalesce_max", c.CoalesceMax.Duration()},
 		{"bridge.request_timeout", c.Bridge.RequestTimeout.Duration()},
+		{"enforce.interval", c.Enforce.Interval.Duration()},
 	} {
 		if knob.d < 0 {
 			return fmt.Errorf("%s %s is negative; omit the line to get the default", knob.name, knob.d)
@@ -313,6 +345,16 @@ func (c *Config) validate() error {
 	if c.Bridge.RequestTimeout.Duration() < time.Second {
 		return fmt.Errorf("bridge.request_timeout %s is too short to complete a request",
 			c.Bridge.RequestTimeout.Duration())
+	}
+	// Enforcement is a recall on a timer. The floor keeps it from fighting a
+	// person at a dimmer; the ceiling is the same bare-number guard as above.
+	if c.Enforce.Interval.Duration() < MinEnforceInterval {
+		return fmt.Errorf("enforce.interval %s is shorter than the %s minimum",
+			c.Enforce.Interval.Duration(), MinEnforceInterval)
+	}
+	if c.Enforce.Interval.Duration() > MaxEnforceInterval {
+		return fmt.Errorf("enforce.interval %s is longer than the %s maximum; note a bare number means seconds",
+			c.Enforce.Interval.Duration(), MaxEnforceInterval)
 	}
 	if c.Bridge.Address != "" {
 		clean, err := CleanAddress(c.Bridge.Address)
@@ -496,16 +538,20 @@ type Lookup interface {
 	GroupShadowed(groupID string, excluded func(string) bool) bool
 }
 
-// Exclusions is the resolved form of the config's exclude lists. Concrete ids,
-// plus the entries that matched nothing, so a typo is visible rather than
-// silent.
+// Exclusions is the resolved form of the config's group and light lists: the
+// exclusions it is named for, and the enforced groups that ride along because
+// they are resolved the same way. Concrete ids, plus the entries that matched
+// nothing, so a typo is visible rather than silent.
 type Exclusions struct {
-	lights map[string]bool
-	groups map[string]bool
+	lights   map[string]bool
+	groups   map[string]bool
+	enforced map[string]bool
 
 	// LightNames and GroupNames record what each id resolved from, for logs.
-	LightNames map[string]string
-	GroupNames map[string]string
+	// EnforcedNames does the same for enforce.groups.
+	LightNames    map[string]string
+	GroupNames    map[string]string
+	EnforcedNames map[string]string
 
 	// Unmatched lists config entries that matched no resource.
 	Unmatched []string
@@ -521,16 +567,23 @@ type Exclusions struct {
 	// are the same silent-typo failure the Unmatched warnings exist to catch,
 	// one struct field further along.
 	OverrideProblems []string
+
+	// EnforceProblems lists enforce.groups entries that name a group the
+	// config also excludes. The two settings contradict each other, and
+	// exclusion wins: it is the list people reach for to keep a room safe.
+	EnforceProblems []string
 }
 
 // ResolveExclusions turns names and ids from the config into resource ids.
 // Matching is case-insensitive and accepts either a name or a uuid.
 func ResolveExclusions(c *Config, reg Lookup) *Exclusions {
 	ex := &Exclusions{
-		lights:     map[string]bool{},
-		groups:     map[string]bool{},
-		LightNames: map[string]string{},
-		GroupNames: map[string]string{},
+		lights:        map[string]bool{},
+		groups:        map[string]bool{},
+		enforced:      map[string]bool{},
+		LightNames:    map[string]string{},
+		GroupNames:    map[string]string{},
+		EnforcedNames: map[string]string{},
 	}
 
 	lights := reg.Lights()
@@ -600,11 +653,44 @@ func ResolveExclusions(c *Config, reg Lookup) *Exclusions {
 	}
 
 	resolveOverrides(c, groups, ex)
+	resolveEnforced(c, groups, ex)
 
 	sort.Strings(ex.Unmatched)
 	sort.Strings(ex.Ineffective)
 	sort.Strings(ex.OverrideProblems)
+	sort.Strings(ex.EnforceProblems)
 	return ex
+}
+
+// resolveEnforced turns enforce.groups into group ids. It runs after the
+// exclusions are complete because a group in both lists is dropped here, and
+// said so: an excluded group is never recalled, enforcement included.
+func resolveEnforced(c *Config, groups []hue.Group, ex *Exclusions) {
+	for _, want := range c.Enforce.Groups {
+		key := normalize(want)
+		if key == "" {
+			ex.Unmatched = append(ex.Unmatched, "enforce.groups: "+strconv.Quote(want))
+			continue
+		}
+		matched := false
+		for _, g := range groups {
+			if normalize(g.ID) != key && normalize(g.Name()) != key {
+				continue
+			}
+			matched = true
+			if ex.groups[g.ID] {
+				ex.EnforceProblems = append(ex.EnforceProblems, fmt.Sprintf(
+					"enforce.groups: %s matches %s, which exclude.rooms also names; exclusion wins and it is never recalled",
+					want, describeGroups([]hue.Group{g})))
+				continue
+			}
+			ex.enforced[g.ID] = true
+			ex.EnforcedNames[g.ID] = g.Name()
+		}
+		if !matched {
+			ex.Unmatched = append(ex.Unmatched, "enforce.groups: "+want)
+		}
+	}
 }
 
 // allShadowed reports whether every group in matched is one no light resolves
@@ -748,6 +834,28 @@ func (e *Exclusions) GroupExcluded(id string) bool {
 		return false
 	}
 	return e.groups[id]
+}
+
+// GroupEnforced reports whether a room or zone is on the enforcement timer.
+func (e *Exclusions) GroupEnforced(id string) bool {
+	if e == nil {
+		return false
+	}
+	return e.enforced[id]
+}
+
+// EnforcedGroupIDs lists the enforced groups, sorted, so every tick walks them
+// in the same order.
+func (e *Exclusions) EnforcedGroupIDs() []string {
+	if e == nil {
+		return nil
+	}
+	out := make([]string, 0, len(e.enforced))
+	for id := range e.enforced {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // SmartSceneOverride returns an explicit smart scene id configured for a group,

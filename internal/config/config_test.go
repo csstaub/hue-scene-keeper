@@ -910,3 +910,103 @@ func TestExampleConfigSelectsNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestEnforceDefaultsAndParses(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "absent.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Enforce.Interval.Duration() != DefaultEnforceInterval {
+		t.Errorf("default interval = %s", cfg.Enforce.Interval.Duration())
+	}
+	if len(cfg.Enforce.Groups) != 0 {
+		t.Errorf("default groups = %v, want none", cfg.Enforce.Groups)
+	}
+
+	cfg, err = Load(writeConfig(t, `
+enforce:
+  interval: 30m
+  groups:
+    - "Downstairs"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Enforce.Interval.Duration() != 30*time.Minute {
+		t.Errorf("interval = %s", cfg.Enforce.Interval.Duration())
+	}
+	if !reflect.DeepEqual(cfg.Enforce.Groups, []string{"Downstairs"}) {
+		t.Errorf("groups = %v", cfg.Enforce.Groups)
+	}
+
+	// Zero means default, like every other duration, and a list with no
+	// interval gets the default too.
+	cfg, err = Load(writeConfig(t, "enforce:\n  interval: 0\n  groups: [Downstairs]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Enforce.Interval.Duration() != DefaultEnforceInterval {
+		t.Errorf("zero interval = %s, want the default", cfg.Enforce.Interval.Duration())
+	}
+}
+
+func TestEnforceIntervalIsBounded(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{"enforce:\n  interval: 30s\n", "shorter than"},
+		{"enforce:\n  interval: 48h\n", "longer than"},
+		{"enforce:\n  interval: -5m\n", "negative"},
+	} {
+		_, err := Load(writeConfig(t, tc.body))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: err = %v, want one mentioning %q", tc.body, err, tc.want)
+		}
+	}
+}
+
+func TestEnforcedGroupsAreResolved(t *testing.T) {
+	cfg := Default()
+	cfg.Enforce.Groups = []string{"downstairs", "r1", "Attic", " "}
+
+	ex := ResolveExclusions(cfg, testLookup())
+
+	for _, id := range []string{"r1", "z1"} {
+		if !ex.GroupEnforced(id) {
+			t.Errorf("group %s should be enforced", id)
+		}
+	}
+	if got := ex.EnforcedGroupIDs(); !reflect.DeepEqual(got, []string{"r1", "z1"}) {
+		t.Errorf("enforced ids = %v", got)
+	}
+	want := []string{`enforce.groups: " "`, "enforce.groups: Attic"}
+	if !reflect.DeepEqual(ex.Unmatched, want) {
+		t.Errorf("unmatched = %v, want %v", ex.Unmatched, want)
+	}
+
+	var nilEx *Exclusions
+	if nilEx.GroupEnforced("r1") || nilEx.EnforcedGroupIDs() != nil {
+		t.Error("a nil Exclusions enforces nothing")
+	}
+}
+
+// TestEnforcingAnExcludedGroupIsReportedAndDropped: the two lists contradict
+// each other, and the one that keeps a room safe has to win.
+func TestEnforcingAnExcludedGroupIsReportedAndDropped(t *testing.T) {
+	cfg := Default()
+	cfg.Exclude.Rooms = []string{"Bedroom"}
+	cfg.Enforce.Groups = []string{"Bedroom", "Downstairs"}
+
+	ex := ResolveExclusions(cfg, testLookup())
+
+	if ex.GroupEnforced("r1") {
+		t.Error("an excluded group must not be enforced")
+	}
+	if !ex.GroupEnforced("z1") {
+		t.Error("the other entry should still be enforced")
+	}
+	if len(ex.EnforceProblems) != 1 || !strings.Contains(ex.EnforceProblems[0], `room "Bedroom"`) {
+		t.Errorf("problems = %v", ex.EnforceProblems)
+	}
+	if len(ex.Unmatched) != 0 {
+		t.Errorf("a matched entry must not also read as unmatched: %v", ex.Unmatched)
+	}
+}

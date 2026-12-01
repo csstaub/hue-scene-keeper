@@ -93,6 +93,20 @@
 #    - "Night Stand Left"
 #    - "0a1b2c3d-1234-5678-9abc-def012345678"
 
+# Put a room or zone back into its scene on a timer, whether or not anything
+# was switched on. For lights that other automations, or people, keep nudging
+# off the scene. Enforcement only ever happens while EVERY light in the group
+# is on. A recall turns on every light in the group, and enforcement must not
+# switch on a light somebody turned off. A group with a light off is left
+# exactly as it is until the next tick. The scene is the one a switch-on would
+# recall: smart_scene_overrides first, then scene_name. An empty list turns
+# the feature off, and the first tick comes one full interval after start.
+#enforce:
+#  # Between 1m and 24h. Every group on the list is checked each tick.
+#  interval: 15m
+#  groups:
+#    - "Downstairs"
+
 # Pin a specific smart scene to a room, bypassing name matching. Rarely
 # needed. Keys are room or zone names or ids, matched case-insensitively. A
 # key matching nothing on the bridge is warned about at startup rather than

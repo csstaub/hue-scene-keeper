@@ -1917,3 +1917,188 @@ func TestActivityForALightWithNoGroupChangesNothing(t *testing.T) {
 		t.Fatalf("activity created a pending entry: %v", pending)
 	}
 }
+
+// --- periodic enforcement ---------------------------------------------------
+
+// enforcedKitchen is a kitchen on the enforcement timer, with a kick channel
+// so a test can fire a tick without waiting out the interval. The policy clock
+// is real time plus advance, so a test can step over the recall floor without
+// touching the hook while dispatch is running.
+func enforcedKitchen(t *testing.T, advance *atomic.Int64) (*fake.Bridge, []string, *Keeper, chan recall) {
+	t.Helper()
+	b, lights := kitchenBridge(t)
+	cfg := testConfig()
+	cfg.Enforce.Groups = []string{"Kitchen"}
+	reg := registry.New()
+	k := New(b.Client(), reg, cfg, testLogger(t), false)
+	k.enforceKick = make(chan struct{})
+	k.now = func() time.Time { return time.Now().Add(time.Duration(advance.Load())) }
+	recalled := make(chan recall, 8)
+	k.onRecalled = func(r recall) { recalled <- r }
+	startPreparedKeeper(t, b, k, reg)
+	return b, lights, k, recalled
+}
+
+func TestEnforcementRecallsAGroupWhoseLightsAreAllOn(t *testing.T) {
+	var advance atomic.Int64
+	b, lights, k, recalled := enforcedKitchen(t, &advance)
+	for _, id := range lights {
+		b.SwitchLight(id, true)
+	}
+	// Those switch-ons cause one ordinary recall. Wait it out, then move the
+	// clock past the floor so the enforcement is not simply too soon.
+	waitForRecalls(t, b, 1)
+	<-recalled
+	settle()
+	advance.Store(int64(config.MinRecallFloor + time.Second))
+
+	k.enforceKick <- struct{}{}
+	waitForRecalls(t, b, 2)
+	select {
+	case r := <-recalled:
+		if r.reason != reasonEnforce || r.sceneID != kitchenScene {
+			t.Fatalf("unexpected recall %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("enforcement never reported")
+	}
+}
+
+// TestEnforcementNeverTurnsALightOn is the whole point of the gate. A room with
+// one light off is left exactly as it is.
+func TestEnforcementNeverTurnsALightOn(t *testing.T) {
+	b, lights, k, _ := enforcedKitchen(t, new(atomic.Int64))
+	for _, id := range lights[1:] {
+		b.SetLightStateSilently(id, true)
+	}
+	// Let the registry see the silent state through a resync.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := k.Resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	k.enforceKick <- struct{}{}
+	settle()
+	if got := b.Recalls(); len(got) != 0 {
+		t.Fatalf("enforcement recalled a room with a light off: %v", got)
+	}
+
+	// Switch the last one on. That is an ordinary trigger and recalls as
+	// usual; it must not have been poisoned by the skipped enforcement.
+	b.SwitchLight(lights[0], true)
+	waitForRecalls(t, b, 1)
+}
+
+// TestEnforcementDoesNotChaseItsOwnEcho: an enforcement recall lands on lights
+// that are already on, so its echo is activity, not edges. Even with the fake
+// echoing every light as newly on, exactly one recall results.
+func TestEnforcementDoesNotChaseItsOwnEcho(t *testing.T) {
+	b, lights, k, _ := enforcedKitchen(t, new(atomic.Int64))
+	b.EchoOnRecall = true
+	for _, id := range lights {
+		b.SetLightStateSilently(id, true)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := k.Resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	k.enforceKick <- struct{}{}
+	waitForRecalls(t, b, 1)
+	settle()
+	if got := b.Recalls(); len(got) != 1 {
+		t.Fatalf("expected exactly one recall, got %d", len(got))
+	}
+}
+
+// TestASwitchOnFoldedIntoAPendingEnforcementIsNotVetoed exercises the fold
+// rule directly. An enforcement entry demands every light on. A light coming
+// on while it waits is a real trigger, and must not inherit that demand.
+func TestASwitchOnFoldedIntoAPendingEnforcementIsNotVetoed(t *testing.T) {
+	b, lights := kitchenBridge(t)
+	for _, id := range lights {
+		b.SetLightStateSilently(id, true)
+	}
+	cfg := testConfig()
+	cfg.Enforce.Groups = []string{"Kitchen"}
+	reg := registry.New()
+	k := New(b.Client(), reg, cfg, testLogger(t), false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := k.Resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	pending := map[string]*pendingRecall{}
+	if !k.schedule(pending, trigger{kind: kindEnforce, id: "room-kitchen", reason: reasonEnforce}) {
+		t.Fatal("enforcement with every light on should schedule")
+	}
+	p := pending["room-kitchen"]
+	if !p.requireAllOn {
+		t.Fatal("an entry the timer created must require every light on")
+	}
+
+	// A second tick folding in keeps the demand.
+	k.schedule(pending, trigger{kind: kindEnforce, id: "room-kitchen", reason: reasonEnforce})
+	if !p.requireAllOn {
+		t.Fatal("another tick must not loosen the gate")
+	}
+
+	// A real switch-on folding in removes it.
+	k.schedule(pending, trigger{kind: kindLight, id: lights[0], reason: reasonSwitchedOn})
+	if p.requireAllOn {
+		t.Fatal("a switch-on folded into the entry must drop the all-on requirement")
+	}
+
+	// And the reverse: a tick folding into an ordinary entry adds nothing.
+	ordinary := map[string]*pendingRecall{}
+	k.schedule(ordinary, trigger{kind: kindLight, id: lights[0], reason: reasonSwitchedOn})
+	k.schedule(ordinary, trigger{kind: kindEnforce, id: "room-kitchen", reason: reasonEnforce})
+	if ordinary["room-kitchen"].requireAllOn {
+		t.Fatal("a tick must not tighten an ordinary entry")
+	}
+}
+
+// TestEnforcementIsVetoedAtSendTime: the gate that counts runs in commit. A
+// light switched off after the tick was accepted still stops the recall.
+func TestEnforcementIsVetoedAtSendTime(t *testing.T) {
+	b, lights := kitchenBridge(t)
+	for _, id := range lights {
+		b.SetLightStateSilently(id, true)
+	}
+	reg := registry.New()
+	k := New(b.Client(), reg, testConfig(), testLogger(t), false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := k.Resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	r := recall{groupID: "room-kitchen", groupName: "Kitchen",
+		sceneID: kitchenScene, sceneName: "Natural Light", reason: reasonEnforce}
+
+	// All on: admitted.
+	p := &pendingRecall{recall: r, requireAllOn: true}
+	if !k.commit(p) {
+		t.Fatal("enforcement with every light on should be admitted")
+	}
+	<-k.sendQ
+	k.finish(map[string]*pendingRecall{}, outcome{pending: p})
+	k.now = func() time.Time { return time.Now().Add(config.MinRecallFloor + time.Second) }
+
+	// One off: refused, and the room is left as it is.
+	b.SetLightStateSilently(lights[2], false)
+	if err := k.Resync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if k.commit(&pendingRecall{recall: r, requireAllOn: true}) {
+		t.Fatal("enforcement with a light off must be refused")
+	}
+	// The same room passes the ordinary any-on gate, so it is the flag doing
+	// the work, not the room.
+	if !k.commit(&pendingRecall{recall: r}) {
+		t.Fatal("the ordinary gate should still admit a room with a light on")
+	}
+}

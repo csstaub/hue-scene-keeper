@@ -25,6 +25,7 @@ const (
 	reasonPowerRestored = "power_restored"
 	reasonStartup       = "startup"
 	reasonReconnect     = "came_on_while_disconnected"
+	reasonEnforce       = "periodic_enforce"
 )
 
 // maxDeviceLookups bounds how many power-restore lookups run at once. They
@@ -91,6 +92,11 @@ const (
 	// changing the room. That is a reason for a recall already waiting on
 	// that room to keep waiting.
 	kindActivity
+	// kindEnforce is the enforcement timer firing for one group. Its id is
+	// the group's, not a light's. It is the one trigger that is not about a
+	// light coming on, and the recall it leads to is gated on every light in
+	// the group being on already, so it never turns anything on.
+	kindEnforce
 )
 
 type trigger struct {
@@ -161,6 +167,13 @@ type pendingRecall struct {
 	// lamp coming back on mains is reason enough to restyle the room however
 	// the entry started life.
 	foldedPowerRestore bool
+
+	// requireAllOn swaps commit's "is any light still on" veto for "is every
+	// light still on". Set only when the enforcement timer creates the entry,
+	// and cleared the moment any other trigger folds into it. That is the
+	// mirror image of foldedPowerRestore: a real switch-on must never be
+	// vetoed because an enforcement happened to be waiting in the same slot.
+	requireAllOn bool
 
 	// The suppression state to put back if the bridge refuses this recall.
 	// It has to be carried on the entry because arming and finding out are
@@ -251,9 +264,11 @@ type Keeper struct {
 	deviceLookups chan deviceLookup
 	lookupsDone   chan string
 
-	// Hooks for tests.
-	now        func() time.Time
-	onRecalled func(recall)
+	// Hooks for tests. enforceKick fires an enforcement tick on demand; the
+	// real ticker runs on a period no test can wait out. Nil in production.
+	now         func() time.Time
+	onRecalled  func(recall)
+	enforceKick chan struct{}
 }
 
 // New builds a Keeper.
@@ -342,6 +357,7 @@ func (k *Keeper) Run(ctx context.Context) error {
 		k.dispatch(ctx)
 	})
 	start("sender", sendCtx, k.sender)
+	start("enforcer", workCtx, k.enforcer)
 	for range maxDeviceLookups {
 		start("lookup", workCtx, k.lookupWorker)
 	}
@@ -483,6 +499,10 @@ func (k *Keeper) Resync(ctx context.Context) error {
 	for id, name := range excl.LightNames {
 		k.log.Info("excluded light (never triggers)", "light", name, "id", id)
 	}
+	for id, name := range excl.EnforcedNames {
+		k.log.Info("enforced group (recalled on a timer while every light is on)",
+			"group", name, "id", id, "every", k.enforceInterval())
+	}
 	for _, entry := range excl.Unmatched {
 		k.log.Warn("config exclusion matched nothing", "entry", entry)
 	}
@@ -492,7 +512,49 @@ func (k *Keeper) Resync(ctx context.Context) error {
 	for _, entry := range excl.OverrideProblems {
 		k.log.Warn("smart scene override problem", "entry", entry)
 	}
+	for _, entry := range excl.EnforceProblems {
+		k.log.Warn("enforcement conflicts with an exclusion", "entry", entry)
+	}
 	return nil
+}
+
+// enforceInterval is how often the enforcement timer fires. A config built by
+// hand may leave it zero, which time.NewTicker refuses, so the default stands
+// in for it the way applyDefaults would have.
+func (k *Keeper) enforceInterval() time.Duration {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	if d := k.cfg.Enforce.Interval.Duration(); d > 0 {
+		return d
+	}
+	return config.DefaultEnforceInterval
+}
+
+// enforcer emits one kindEnforce trigger per enforced group on every tick.
+//
+// It decides nothing. Which groups are enforced was settled by Resync, whether
+// each one qualifies is settled on dispatch, and the recall itself goes out
+// through the same pending queue, floor, suppression and sender as every
+// other. The first tick comes one whole interval after start, on purpose. A
+// restart must not restyle a room, the same reasoning as apply_on_startup
+// defaulting to off.
+func (k *Keeper) enforcer(ctx context.Context) {
+	ticker := time.NewTicker(k.enforceInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-k.enforceKick:
+		}
+		k.mu.RLock()
+		excl := k.excl
+		k.mu.RUnlock()
+		for _, id := range excl.EnforcedGroupIDs() {
+			k.emit(trigger{kind: kindEnforce, id: id, reason: reasonEnforce})
+		}
+	}
 }
 
 // enqueueStartupTriggers queues one trigger per group that has a light on.
@@ -799,6 +861,15 @@ func (k *Keeper) schedule(pending map[string]*pendingRecall, t trigger) bool {
 		if r.reason == reasonPowerRestored {
 			p.foldedPowerRestore = true
 		}
+		// The opposite direction for enforcement. An entry the timer created
+		// demands every light on, which a light that just came on would fail
+		// if a second one is still off. That light is a real trigger and its
+		// recall was always going to turn the room on, so the stricter gate
+		// comes off. An enforce tick folding into an ordinary entry changes
+		// nothing: the ordinary gate already applies.
+		if t.kind != kindEnforce {
+			p.requireAllOn = false
+		}
 		return k.extend(p)
 	}
 
@@ -808,7 +879,8 @@ func (k *Keeper) schedule(pending map[string]*pendingRecall, t trigger) bool {
 
 	now := schedNow()
 	k.seq++
-	p := &pendingRecall{recall: r, seq: k.seq, hardAt: now.Add(hard), triggeredAt: t.at}
+	p := &pendingRecall{recall: r, seq: k.seq, hardAt: now.Add(hard), triggeredAt: t.at,
+		requireAllOn: t.kind == kindEnforce}
 	if p.triggeredAt.IsZero() {
 		// Every real trigger is stamped by emit; this only covers a caller
 		// that built one by hand, so the log never shows a decades-long wait.
@@ -1101,11 +1173,15 @@ func (k *Keeper) groupForLight(lightID string) (hue.Group, bool) {
 	return k.reg.GroupForLight(lightID, excl.GroupExcluded)
 }
 
-// resolve turns a light trigger into zero or one recall, applying the
-// exclusion rules and the post-recall suppression window.
+// resolve turns a trigger into zero or one recall, applying the exclusion
+// rules and the post-recall suppression window. A light trigger is attributed
+// to its group first; an enforce trigger already names one.
 func (k *Keeper) resolve(t trigger) (recall, bool) {
+	if t.kind == kindEnforce {
+		return k.resolveEnforce(t)
+	}
 	k.mu.RLock()
-	excl, cfg := k.excl, k.cfg
+	excl := k.excl
 	k.mu.RUnlock()
 
 	lightID := t.id
@@ -1133,6 +1209,37 @@ func (k *Keeper) resolve(t trigger) (recall, bool) {
 		}
 		return recall{}, false
 	}
+	return k.resolveGroup(group, lightName, t.reason)
+}
+
+// resolveEnforce turns an enforcement tick for a group into a recall, or
+// nothing. The all-lights-on gate is checked here as a filter, so a room that
+// is simply off does not put an entry in pending every interval only to be
+// vetoed in commit at INFO. commit checks it again, authoritatively, at send
+// time: a light switched off during the coalesce window still vetoes.
+func (k *Keeper) resolveEnforce(t trigger) (recall, bool) {
+	group, ok := k.reg.Group(t.id)
+	if !ok {
+		// Deleted on the bridge since the last resync. The next resync drops
+		// it from the enforced set.
+		k.log.Debug("enforced group no longer exists", "id", t.id)
+		return recall{}, false
+	}
+	if !k.reg.GroupAllLightsOn(group.ID) {
+		k.log.Debug("skipping enforcement, not every light in the group is on",
+			"group", group.Name())
+		return recall{}, false
+	}
+	return k.resolveGroup(group, "timer", t.reason)
+}
+
+// resolveGroup is the half of resolution shared by every trigger kind once a
+// group is known: the suppression window, then the scene.
+func (k *Keeper) resolveGroup(group hue.Group, lightName, reason string) (recall, bool) {
+	k.mu.RLock()
+	cfg := k.cfg
+	k.mu.RUnlock()
+
 	// The suppression window: this is almost certainly the echo of our own
 	// recall turning the room's lights on.
 	if until, ok := k.suppressUntil[group.ID]; ok && k.now().Before(until) {
@@ -1155,7 +1262,7 @@ func (k *Keeper) resolve(t trigger) (recall, bool) {
 		sceneID:   scene.ID,
 		sceneName: scene.Name(),
 		lightName: lightName,
-		reason:    t.reason,
+		reason:    reason,
 	}, true
 }
 
@@ -1214,7 +1321,17 @@ func (k *Keeper) commit(p *pendingRecall) bool {
 	// returning and would veto every restore. Switch-on, startup and reconnect
 	// all take their triggers from the registry in the first place, so asking
 	// it again here is both meaningful and current.
-	if !p.skipsOnCheck() && !k.reg.GroupHasLightOn(r.groupID) {
+	switch {
+	case p.requireAllOn:
+		// Enforcement must never turn a light on. resolveEnforce checked this
+		// when the tick arrived; this is the check that counts, against the
+		// registry as it stands the moment the recall is about to go out.
+		if !k.reg.GroupAllLightsOn(r.groupID) {
+			k.log.Info("skipping enforcement, not every light in the group is on any more",
+				"group", r.groupName)
+			return false
+		}
+	case !p.skipsOnCheck() && !k.reg.GroupHasLightOn(r.groupID):
 		k.log.Info("skipping recall, no light in the group is on any more", "group", r.groupName)
 		return false
 	}
@@ -1482,6 +1599,11 @@ func (k *Keeper) Explain(query string) string {
 		fmt.Fprintf(&b, "result: switching this light on would PUT recall:activate on smart_scene/%s\n", scene.ID)
 		fmt.Fprintf(&b, "        turning on all %d lights in %s\n",
 			len(k.reg.LightIDsInGroup(group.ID)), group.Name())
+	}
+	if excl.GroupEnforced(group.ID) {
+		fmt.Fprintf(&b, "timer:  %s is also recalled every %s, but only while every\n",
+			group.Name(), k.enforceInterval())
+		b.WriteString("        one of its lights is on; enforcement never turns a light on\n")
 	}
 	fmt.Fprintf(&b, "limits: the recall waits for %s of quiet in this group, deferred\n",
 		cfg.CoalesceWindow.Duration())

@@ -619,6 +619,7 @@ type listGroup struct {
 	ID         string      `json:"id"`
 	Type       string      `json:"type"`
 	Excluded   bool        `json:"excluded"`
+	Enforced   bool        `json:"enforced"`
 	SmartScene *listScene  `json:"smart_scene"`
 	Lights     []listLight `json:"lights"`
 }
@@ -656,6 +657,7 @@ func cmdList(ctx context.Context, g globals, log *slog.Logger) error {
 		entry := listGroup{
 			Name: grp.Name(), ID: grp.ID, Type: grp.Type,
 			Excluded: excl.GroupExcluded(grp.ID),
+			Enforced: excl.GroupEnforced(grp.ID),
 		}
 		if scene, ok := reg.SmartSceneForGroup(grp.ID, cfg.SceneName); ok {
 			entry.SmartScene = &listScene{Name: scene.Name(), ID: scene.ID, State: scene.State}
@@ -683,6 +685,9 @@ func cmdList(ctx context.Context, g globals, log *slog.Logger) error {
 		marker := ""
 		if grp.Excluded {
 			marker = "  [EXCLUDED - never recalled]"
+		}
+		if grp.Enforced {
+			marker += fmt.Sprintf("  [ENFORCED every %s while every light is on]", cfg.Enforce.Interval.Duration())
 		}
 		fmt.Printf("%s %s%s\n", strings.ToUpper(grp.Type), grp.Name, marker)
 		if grp.SmartScene == nil {
@@ -714,6 +719,9 @@ func cmdList(ctx context.Context, g globals, log *slog.Logger) error {
 		fmt.Printf("warning: %s\n", entry)
 	}
 	for _, entry := range excl.OverrideProblems {
+		fmt.Printf("warning: %s\n", entry)
+	}
+	for _, entry := range excl.EnforceProblems {
 		fmt.Printf("warning: %s\n", entry)
 	}
 	return nil

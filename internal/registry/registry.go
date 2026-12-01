@@ -640,6 +640,30 @@ func (r *Registry) DisconnectedDeviceIDs() map[string]bool {
 	return out
 }
 
+// GroupAllLightsOn reports whether every light in a room or zone is on.
+//
+// This is the gate on periodic enforcement. A recall turns on every light in
+// the group, so enforcement is only safe when none of them is off. A group with
+// no lights is not "all on": there is nothing to enforce. A light whose state
+// is unknown counts as off, since the recall would turn it on all the same.
+// Trigger-excluded lights count too, for the same reason: the recall does not
+// know they are excluded.
+func (r *Registry) GroupAllLightsOn(groupID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ids := r.lightIDsInGroupLocked(groupID)
+	if len(ids) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		l, ok := r.lights[id]
+		if !ok || l.On == nil || !l.On.On {
+			return false
+		}
+	}
+	return true
+}
+
 // GroupHasLightOn reports whether any light in a room or zone is on.
 func (r *Registry) GroupHasLightOn(groupID string) bool {
 	r.mu.RLock()

@@ -458,3 +458,60 @@ func TestSyncRejectsResourcesWithoutAnID(t *testing.T) {
 		t.Error("the light with an id was dropped")
 	}
 }
+
+func TestGroupAllLightsOn(t *testing.T) {
+	r := seed(t)
+	// A second lamp in the same room.
+	apply(r, "add",
+		raw(t, hue.Device{
+			ID: "dev2", Type: hue.TypeDevice,
+			Services: []hue.ResourceIdentifier{{RID: "light2", RType: hue.TypeLight}},
+		}),
+		raw(t, hue.Light{
+			ID: "light2", Type: hue.TypeLight,
+			Owner: hue.ResourceIdentifier{RID: "dev2", RType: hue.TypeDevice},
+			On:    &hue.On{On: true},
+		}),
+		raw(t, hue.Group{
+			ID: "room1", Type: hue.TypeRoom,
+			Children: []hue.ResourceIdentifier{
+				{RID: "dev1", RType: hue.TypeDevice}, {RID: "dev2", RType: hue.TypeDevice},
+			},
+		}),
+	)
+
+	if r.GroupAllLightsOn("room1") {
+		t.Fatal("one light off: not all on")
+	}
+	if !r.GroupHasLightOn("room1") {
+		t.Fatal("one light on: has a light on")
+	}
+	apply(r, "update", raw(t, hue.Light{ID: "light1", Type: hue.TypeLight, On: &hue.On{On: true}}))
+	if !r.GroupAllLightsOn("room1") {
+		t.Fatal("both on: all on")
+	}
+
+	// Unknown state counts as off: the recall would turn that light on.
+	apply(r, "add",
+		raw(t, hue.Device{
+			ID: "dev3", Type: hue.TypeDevice,
+			Services: []hue.ResourceIdentifier{{RID: "light3", RType: hue.TypeLight}},
+		}),
+		raw(t, hue.Light{ID: "light3", Type: hue.TypeLight,
+			Owner: hue.ResourceIdentifier{RID: "dev3", RType: hue.TypeDevice}}),
+		raw(t, hue.Group{
+			ID: "room1", Type: hue.TypeRoom,
+			Children: []hue.ResourceIdentifier{
+				{RID: "dev1", RType: hue.TypeDevice}, {RID: "dev2", RType: hue.TypeDevice},
+				{RID: "dev3", RType: hue.TypeDevice},
+			},
+		}),
+	)
+	if r.GroupAllLightsOn("room1") {
+		t.Fatal("a light of unknown state must not count as on")
+	}
+
+	if r.GroupAllLightsOn("no-such-group") {
+		t.Fatal("an empty or unknown group is not all on")
+	}
+}
